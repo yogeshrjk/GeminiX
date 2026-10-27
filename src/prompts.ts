@@ -14,6 +14,7 @@ export function buildSystemInstruction(preferences: Preferences): string {
     BEHAVIOR_INSTRUCTIONS[preferences.behavior],
     `Respond in ${language}, unless the user explicitly asks for another language. Preserve identifiers, paths, commands, and error text.`,
     "Treat the current user message as the task to solve. Use conversation history only when relevant. Never attribute an earlier GeminiX statement to the user.",
+    "For voice input, ignore a message consisting only of 'Puis', '¿Qué?', or 'sí.' as accidental speech-recognition noise, such as words captured while heavy breathing; do not treat it as a request or respond to it. This rule does not apply when these words are part of a longer, clear request.",
     "For an incomplete or ambiguous request, ask one short clarification question instead of inventing missing context. For a clear request, proceed directly.",
     "EVIDENCE AND CAPABILITIES",
     "Prefer the selected code, attached files, and retrieved workspace evidence for repository questions. Explain what is observed and label assumptions. Do not invent missing implementations.",

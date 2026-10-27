@@ -27,6 +27,7 @@ void test("asks for clarification instead of inventing intent from a fragment", 
   });
 
   assert.match(instruction, /current user message as the task to solve/u);
+  assert.match(instruction, /ignore a message consisting only of 'Puis', '¿Qué\?', or 'sí\.'/u);
   assert.match(instruction, /ask one short clarification question instead of inventing missing context/u);
   assert.match(instruction, /Do not search the web merely to explain stable programming concepts/u);
   assert.match(instruction, /Never attribute an earlier GeminiX statement to the user/u);

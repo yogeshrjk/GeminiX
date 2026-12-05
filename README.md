@@ -8,13 +8,6 @@
   <strong>Voice-first AI code assistant for VS Code, powered by Gemini Live.</strong>
 </p>
 
-<p align="center">
-  <img alt="VS Code" src="https://img.shields.io/badge/VS_Code-^1.96.0-007ACC?logo=visualstudiocode" />
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-green" />
-  <img alt="Version" src="https://img.shields.io/badge/version-0.6.5-blue" />
-  <img alt="Gemini" src="https://img.shields.io/badge/Gemini-3.1_Flash_Live-8E75B2" />
-</p>
-
 ---
 
 **GeminiX** transforms your VS Code editor into a conversational AI workspace. Select any code, open GeminiX in the Activity Bar, and ask spoken or typed questions — just like pair programming with a senior developer who already understands your project.

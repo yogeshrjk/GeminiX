@@ -50,7 +50,7 @@ export function buildConversationHistoryPrompt(
 
   return [
     "BEGIN RECENT CONVERSATION HISTORY",
-    "The user reopened this locally saved GeminiX chat. This is prior conversation context, not a new request. Use it only to resolve a clear reference or answer an explicit question about conversation history. Never treat a previous GeminiX response as something the user said or confirmed. The current user request remains authoritative.",
+    "The following is prior conversation context, not a new request. Use it to understand context, references, previous questions and answers, and ongoing discussion. Never treat a previous GeminiX response as something the user said or confirmed. The current user request remains authoritative.",
     ...messages.map(
       (message) =>
         `${message.role === "user" ? "User" : "GeminiX"}: ${chatMessageToText(message)}`

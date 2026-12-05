@@ -32,9 +32,11 @@ export function readPreferences(): Preferences {
     behavior: isOneOf(behaviorValue, BEHAVIORS)
       ? behaviorValue
       : "professional",
-    liveModel: isOneOf(liveModelValue, LIVE_MODELS)
-      ? liveModelValue
-      : "gemini-3.8-live",
+    liveModel:
+      isOneOf(liveModelValue, LIVE_MODELS) &&
+      liveModelValue !== "gemini-3.8-live-extended-thinking"
+        ? liveModelValue
+        : "gemini-3.8-live",
     thinkingLevel: isOneOf(thinkingLevelValue, THINKING_LEVELS)
       ? thinkingLevelValue
       : "high"

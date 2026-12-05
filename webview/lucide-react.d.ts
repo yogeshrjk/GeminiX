@@ -108,3 +108,9 @@ declare module "lucide-react/dist/esm/icons/share-2.mjs" {
     readonly [string, Readonly<Record<string, string | number>>]
   >;
 }
+
+declare module "lucide-react/dist/esm/icons/play.mjs" {
+  export const __iconNode: ReadonlyArray<
+    readonly [string, Readonly<Record<string, string | number>>]
+  >;
+}

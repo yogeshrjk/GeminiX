@@ -2,7 +2,7 @@
   "name": "gemini-x",
   "displayName": "GeminiX",
   "description": "Explore and explain selected code with Gemini Live inside VS Code.",
-  "version": "0.6.8",
+  "version": "0.6.9",
   "icon": "media/gemini-x.png",
   "publisher": "YogeshRajak",
   "license": "MIT",
@@ -44,7 +44,7 @@
   "scripts": {
     "build": "node esbuild.mjs",
     "check": "tsc --noEmit && eslint .",
-    "package": "npm run check && npm test && npm run build && vsce package --out gemini-x-v0.6.8.vsix",
+    "package": "npm run check && npm test && npm run build && vsce package --out gemini-x-v0.6.9.vsix",
     "test": "node --import tsx --test tests/*.test.ts",
     "vscode:prepublish": "npm run build",
     "test:ui": "npm run build && node --test tests/webview.integration.mjs"
@@ -215,7 +215,8 @@
           "enumDescriptions": [
             "Gemini 3.8 Live (Default)",
             "Gemini 3.1 Flash Live",
-            "Gemini 3.8 Live Extended Thinking (asynchronous reasoning and tools)"
+            "Gemini 3.8 Live Extended Thinking (asynchronous reasoning and tools)",
+            "Gemini 3.8 Live Extended Thinking (Disabled)"
           ],
           "description": "Live model used for bidirectional streaming voice conversations."
         },

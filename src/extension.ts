@@ -2,7 +2,7 @@ import { createWebTools } from "./webTools.js";
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { AttachmentStore } from "./attachments.js";
-import { ChatHistoryStore } from "./chatHistory.js";
+import { ChatHistoryStore, selectRecentConversationMessages } from "./chatHistory.js";
 import {
   captureEditorContext,
   captureCurrentPageContext,
@@ -18,6 +18,7 @@ import { isLiveFunctionResponse } from "./liveProtocol.js";
 import { MicrophoneCapture } from "./microphoneCapture.js";
 import {
   buildConversationHistoryPrompt,
+  buildCurrentPagePrompt,
   buildEditorContextPrompt,
   buildTextPrompt,
   buildWorkspaceContextPrompt,
@@ -26,10 +27,11 @@ import { readPreferences, savePreferences } from "./preferences.js";
 import { isDirectSelectedCodeRequest } from "./requestIntent.js";
 import { TranscribeLiveSession } from "./transcribeSession.js";
 import { reconcileSpokenTranscript } from "./transcriptReconciler.js";
-import type { EditorContext, Preferences, StoredChat } from "./types.js";
+import { VoiceTester } from "./voiceTester.js";
+import type { ChatMessage, EditorContext, Preferences, StoredChat } from "./types.js";
 import { WorkspaceContextRetriever } from "./workspaceContext.js";
 
-const API_KEY_SECRET = "liveline.geminiApiKey";
+const GEMINI_API_KEY_STORAGE_KEY = "liveline.geminiApiKey";
 const VIEW_ID = "liveline.chatView";
 
 interface WebviewMessage {
@@ -39,6 +41,7 @@ interface WebviewMessage {
   readonly url?: string;
   readonly muted?: boolean;
   readonly voiceEnabled?: boolean;
+  readonly voice?: string;
   readonly requestId?: string;
   readonly actionId?: string;
   readonly code?: string;
@@ -59,6 +62,7 @@ interface WebviewMessage {
   readonly messageId?: string;
   readonly rawTranscript?: string;
   readonly modelResponse?: string;
+  readonly recentMessages?: readonly ChatMessage[];
 }
 
 interface ApplyTarget {
@@ -96,18 +100,38 @@ class GeminiXViewProvider
   private microphone: MicrophoneCapture | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly workspaceContextRetriever = new WorkspaceContextRetriever();
+  private readonly voiceTester = new VoiceTester();
   private readonly applyTargets = new Map<string, ApplyTarget>();
   private readonly attachmentStore = new AttachmentStore();
   private readonly chatHistory: ChatHistoryStore;
+  private activeChatId: string | undefined;
+  private latestConversation: readonly ChatMessage[] = [];
   private turnPrimaryContext: EditorContext | undefined;
   private workspaceToolCallsThisTurn = 0;
   private micMuted = false;
   private screenShareTimer: NodeJS.Timeout | undefined;
+  private liveReconnectTimer: NodeJS.Timeout | undefined;
+  private liveReconnectAttempts = 0;
   private lastScreenFrameKey = "";
-  private sessionHistorySeeded = false;
   private turnGeneration = 0;
   private sessionGeneration = 0;
   private readonly toolRequests = new Map<string, AbortController>();
+
+  private async getConversationContext(
+    chatId: string | undefined,
+    recentMessages: readonly ChatMessage[] | undefined,
+  ): Promise<readonly ChatMessage[]> {
+    if (recentMessages && recentMessages.length > 0) {
+      return selectRecentConversationMessages(recentMessages);
+    }
+    if (chatId) {
+      return this.chatHistory.conversationContext(chatId);
+    }
+    if (this.latestConversation.length > 0) {
+      return selectRecentConversationMessages(this.latestConversation);
+    }
+    return [];
+  }
 
   private cancelPendingTurn(): void {
     this.turnGeneration += 1;
@@ -325,7 +349,7 @@ class GeminiXViewProvider
       return;
     }
 
-    await this.secrets.store(API_KEY_SECRET, apiKey.trim());
+    await this.secrets.store(GEMINI_API_KEY_STORAGE_KEY, apiKey.trim());
     await this.postApiStatus();
     void vscode.window.showInformationMessage(
       "GeminiX API key saved securely.",
@@ -333,6 +357,7 @@ class GeminiXViewProvider
   }
 
   public dispose(): void {
+    this.voiceTester.stop();
     this.disposeLiveResources();
     this.disposables.forEach((disposable) => {
       disposable.dispose();
@@ -346,6 +371,47 @@ class GeminiXViewProvider
         case "ready":
           await this.sendInitialState();
           break;
+        case "testVoice": {
+          const voice = message.voice ?? readPreferences().voice;
+          const apiKey = await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY);
+          if (!apiKey) {
+            this.post({
+              type: "voiceTestStatus",
+              status: "error",
+              message: "Configure your Gemini API key in settings before testing voices."
+            });
+            break;
+          }
+          this.post({ type: "voiceTestStatus", status: "loading", voice });
+          this.voiceTester.test(voice, apiKey, {
+            onAudioChunk: (v, chunk) => {
+              this.post({
+                type: "voiceTestAudio",
+                voice: v,
+                audioPcmBase64: chunk,
+                complete: false
+              });
+            },
+            onComplete: (v) => {
+              this.post({ type: "voiceTestAudio", voice: v, complete: true });
+              this.post({ type: "voiceTestStatus", status: "stopped", voice: v });
+            },
+            onError: (v, error) => {
+              this.post({
+                type: "voiceTestStatus",
+                status: "error",
+                message: error,
+                voice: v
+              });
+            }
+          });
+          break;
+        }
+        case "stopTestVoice": {
+          this.voiceTester.stop();
+          this.post({ type: "voiceTestStatus", status: "stopped" });
+          break;
+        }
         case "saveApiKey":
           await this.saveApiKey(message.value);
           break;
@@ -356,6 +422,7 @@ class GeminiXViewProvider
           await this.updatePreferences(message.preferences);
           break;
         case "startSession":
+          this.liveReconnectAttempts = 0;
           await this.startSession(message.voiceEnabled ?? true);
           break;
         case "stopSession":
@@ -370,7 +437,8 @@ class GeminiXViewProvider
             message.currentPageUri,
             message.attachmentIds,
             message.fromEdit,
-            message.imageContexts
+            message.imageContexts,
+            message.recentMessages
           );
           break;
         case "pickFileAttachments":
@@ -383,9 +451,17 @@ class GeminiXViewProvider
           this.removeAttachment(message.value);
           break;
         case "saveChat":
+          if (message.chat?.id) {
+            this.activeChatId = message.chat.id;
+            this.latestConversation = message.chat.messages;
+          }
           await this.saveChat(message.chat);
           break;
         case "loadChat":
+          if (message.chatId) {
+            this.activeChatId = message.chatId;
+            this.latestConversation = await this.chatHistory.conversationContext(message.chatId);
+          }
           await this.loadChat(message.chatId);
           break;
         case "deleteChat":
@@ -411,7 +487,7 @@ class GeminiXViewProvider
             this.transcribeSession?.sendAudioStreamEnd();
           }
           if (!this.micMuted && !this.microphone) {
-            const apiKey = await this.secrets.get(API_KEY_SECRET);
+            const apiKey = await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY);
             if (apiKey && this.session?.isConnected) this.startMicrophone(apiKey);
           }
           this.post({
@@ -472,7 +548,7 @@ class GeminiXViewProvider
     await this.chatHistory.initialize();
     this.post({
       type: "initialState",
-      apiConfigured: Boolean(await this.secrets.get(API_KEY_SECRET)),
+      apiConfigured: Boolean(await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY)),
       preferences: readPreferences(),
       selection: summarizeEditorContext(captureEditorContext()),
       currentPage: summarizeCurrentPage(captureCurrentPageContext()),
@@ -487,13 +563,13 @@ class GeminiXViewProvider
       throw new Error("Enter a Gemini API key before saving.");
     }
 
-    await this.secrets.store(API_KEY_SECRET, apiKey);
+    await this.secrets.store(GEMINI_API_KEY_STORAGE_KEY, apiKey);
     await this.postApiStatus();
   }
 
   private async removeApiKey(): Promise<void> {
     this.stopSession();
-    await this.secrets.delete(API_KEY_SECRET);
+    await this.secrets.delete(GEMINI_API_KEY_STORAGE_KEY);
     await this.postApiStatus();
   }
 
@@ -516,8 +592,10 @@ class GeminiXViewProvider
   }
 
   private async startSession(voiceEnabled = true): Promise<void> {
+    clearTimeout(this.liveReconnectTimer);
+    this.liveReconnectTimer = undefined;
     const generation = ++this.sessionGeneration;
-    const apiKey = await this.secrets.get(API_KEY_SECRET);
+    const apiKey = await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY);
     if (generation !== this.sessionGeneration) return;
     if (!apiKey) {
       this.post({ type: "apiRequired" });
@@ -525,7 +603,6 @@ class GeminiXViewProvider
     }
 
     this.disposeLiveResources();
-    this.sessionHistorySeeded = false;
     const preferences = readPreferences();
     this.post({ type: "sessionModel", liveModel: preferences.liveModel });
     const session = new LiveSession((event) => {
@@ -692,6 +769,7 @@ class GeminiXViewProvider
     attachmentIds: readonly string[] | undefined,
     fromEdit: boolean | undefined,
     imageContexts: Readonly<Record<string, string>> | undefined,
+    recentMessages?: readonly ChatMessage[],
   ): Promise<void> {
     const session = this.session;
     const userText = text?.trim() ?? "";
@@ -727,13 +805,14 @@ class GeminiXViewProvider
       return;
     }
 
-    const currentPageContext = includeCurrentPage
-      ? captureCurrentPageContext(currentPageUri)
-      : undefined;
+    const currentPageContext =
+      (includeCurrentPage
+        ? captureCurrentPageContext(currentPageUri)
+        : undefined) ?? (!context ? captureCurrentPageContext() : undefined);
     const applyTargetId = this.registerApplyTarget(context);
     this.turnPrimaryContext = context;
     this.workspaceToolCallsThisTurn = 0;
-    const apiKey = await this.secrets.get(API_KEY_SECRET);
+    const apiKey = await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY);
     const preparedAttachments = await this.attachmentStore.prepare(
       requestedAttachmentIds,
       apiKey,
@@ -765,15 +844,18 @@ class GeminiXViewProvider
       this.postWorkspaceSearchCompleted(requestId, workspaceContext);
     }
 
-    // The Live session is stateful: Gemini already remembers everything said
-    // in the current session. Resending the full history on every typed
-    // question bloats the context (which makes the model repeat itself) and
-    // burns API quota. Seed the history only once, on the first user turn of
-    // a session, and only when the chat is a restored one with prior messages.
-    const isFirstSessionTurn = !this.sessionHistorySeeded;
-    const conversation = await this.chatHistory.conversationContext(chatId);
+    if (chatId) {
+      this.activeChatId = chatId;
+    }
+    const conversation = await this.getConversationContext(
+      chatId,
+      recentMessages,
+    );
+    if (conversation.length > 0) {
+      this.latestConversation = conversation;
+    }
     const conversationPrompt =
-      isFirstSessionTurn && conversation.length > 0
+      conversation.length > 0
         ? buildConversationHistoryPrompt(conversation)
         : "";
     const prompt = buildTextPrompt(
@@ -797,7 +879,6 @@ class GeminiXViewProvider
       return;
     }
 
-    this.sessionHistorySeeded = true;
     this.post({
       type: "textAccepted",
       requestId,
@@ -938,33 +1019,79 @@ class GeminiXViewProvider
     this.cancelPendingTurn();
     const generation = this.turnGeneration;
     const context = captureEditorContext();
+    const currentPage = !context ? captureCurrentPageContext() : undefined;
     const session = this.session;
     this.turnPrimaryContext = context;
     this.workspaceToolCallsThisTurn = 0;
-    if (context && session?.isConnected) {
-      const workspaceContext = await this.workspaceContextRetriever.retrieve(
-        "",
-        context,
-      );
-      if (session !== this.session || generation !== this.turnGeneration || !this.session.isConnected) {
-        return;
-      }
 
-      const workspacePrompt = buildWorkspaceContextPrompt(workspaceContext);
-      session.sendText(
-        [
-          buildEditorContextPrompt(context),
-          workspacePrompt,
-          "The user is now asking a voice question about this context.",
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+    if (session?.isConnected) {
+      const conversation = await this.getConversationContext(
+        this.activeChatId,
+        this.latestConversation,
       );
+      const conversationPrompt =
+        conversation.length > 0
+          ? buildConversationHistoryPrompt(conversation)
+          : "";
+
+      if (context) {
+        const workspaceContext = await this.workspaceContextRetriever.retrieve(
+          "",
+          context,
+        );
+        if (session !== this.session || generation !== this.turnGeneration || !this.session.isConnected) {
+          return;
+        }
+
+        const workspacePrompt = buildWorkspaceContextPrompt(workspaceContext);
+        session.sendText(
+          [
+            conversationPrompt,
+            buildEditorContextPrompt(context),
+            workspacePrompt,
+            "The user is now asking a voice question about this context.",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        );
+      } else if (currentPage) {
+        if (session !== this.session || generation !== this.turnGeneration || !this.session.isConnected) {
+          return;
+        }
+        session.sendText(
+          [
+            conversationPrompt,
+            buildCurrentPagePrompt(currentPage),
+            "The user is now asking a voice question about this active file.",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        );
+      } else if (conversationPrompt) {
+        if (session !== this.session || generation !== this.turnGeneration || !this.session.isConnected) {
+          return;
+        }
+        session.sendText(
+          [
+            conversationPrompt,
+            "The user is now asking a voice question continuing this conversation.",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        );
+      }
     }
+
+    const contextSummary = summarizeEditorContext(context) ?? (currentPage ? {
+      fileName: currentPage.fileName,
+      startLine: currentPage.startLine,
+      endLine: currentPage.endLine,
+      label: currentPage.fileName,
+    } : undefined);
 
     this.post({
       type: "voiceContext",
-      context: summarizeEditorContext(context),
+      context: contextSummary,
       applyTargetId: this.registerApplyTarget(context),
     });
   }
@@ -987,7 +1114,9 @@ class GeminiXViewProvider
         this.post({ type: "debugLog", message: event.message });
         break;
       case "error":
-        this.disposeLiveResources();
+        // Let the socket's close event own teardown and recovery. Disposing
+        // here detaches the close listener, so transient failures never get
+        // the bounded reconnect attempt below.
         this.post({ type: "sessionError", message: event.message });
         break;
       case "closed":
@@ -998,6 +1127,7 @@ class GeminiXViewProvider
         this.microphone?.dispose();
         this.microphone = undefined;
         this.session = undefined;
+        if (this.scheduleLiveReconnect(event)) break;
         this.post({
           type: "sessionClosed",
           code: event.code,
@@ -1009,6 +1139,9 @@ class GeminiXViewProvider
   }
 
   private disposeLiveResources(): void {
+    clearTimeout(this.liveReconnectTimer);
+    this.liveReconnectTimer = undefined;
+    this.voiceTester.stop();
     this.sessionGeneration += 1;
     this.cancelPendingTurn();
     this.stopScreenSharing();
@@ -1020,6 +1153,34 @@ class GeminiXViewProvider
     this.session = undefined;
   }
 
+  private scheduleLiveReconnect(
+    event: Extract<LiveSessionEvent, { type: "closed" }>,
+  ): boolean {
+    const transientClose =
+      event.code === 1000 || event.code === 1006 || event.code === 1011;
+    if (
+      event.intentional ||
+      !transientClose ||
+      this.liveReconnectAttempts >= 1
+    ) {
+      return false;
+    }
+
+    this.liveReconnectAttempts += 1;
+    const generation = this.sessionGeneration;
+    const voiceEnabled = !this.micMuted;
+    this.post({
+      type: "sessionRetrying",
+      message: `Gemini ended the live connection (code ${event.code}). Reconnecting once…`,
+    });
+    this.liveReconnectTimer = setTimeout(() => {
+      this.liveReconnectTimer = undefined;
+      if (generation !== this.sessionGeneration || this.session) return;
+      void this.startSession(voiceEnabled);
+    }, 1_000);
+    return true;
+  }
+
   private async reconcileVoiceTranscript(
     messageId: string | undefined,
     rawTranscript: string | undefined,
@@ -1028,7 +1189,7 @@ class GeminiXViewProvider
     if (!messageId || !rawTranscript || !modelResponse) {
       return;
     }
-    const apiKey = await this.secrets.get(API_KEY_SECRET);
+    const apiKey = await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY);
     if (!apiKey) {
       return;
     }
@@ -1051,7 +1212,7 @@ class GeminiXViewProvider
   private async postApiStatus(): Promise<void> {
     this.post({
       type: "apiStatus",
-      configured: Boolean(await this.secrets.get(API_KEY_SECRET)),
+      configured: Boolean(await this.secrets.get(GEMINI_API_KEY_STORAGE_KEY)),
     });
   }
 
@@ -1746,7 +1907,7 @@ class GeminiXViewProvider
             <select id="modelSelect">
               <option value="gemini-3.8-live">Gemini 3.8 Live (Default)</option>
               <option value="gemini-3.1-flash-live-preview">Gemini 3.1 Flash Live</option>
-              <option value="gemini-3.8-live-extended-thinking">Gemini 3.8 Live Extended Thinking</option>
+              <option value="gemini-3.8-live-extended-thinking" disabled>Gemini 3.8 Live Extended Thinking (Disabled)</option>
             </select>
           </label>
           <label id="thinkingLevelField" class="field hidden">
@@ -1758,10 +1919,23 @@ class GeminiXViewProvider
               <option value="high">High (Extended)</option>
             </select>
           </label>
-          <label class="field">
+          <div class="field">
             <span>Gemini voice</span>
-            <select id="voiceSelect"></select>
-          </label>
+            <div class="voice-select-row">
+              <select id="voiceSelect"></select>
+              <button
+                id="testVoiceButton"
+                class="test-voice-button"
+                type="button"
+                title="Test selected voice"
+                aria-label="Test selected voice"
+              >
+                <span id="testVoiceIcon" class="test-voice-icon"></span>
+                <span id="testVoiceLabel">Test voice</span>
+              </button>
+            </div>
+            <p id="testVoiceStatus" class="field-help warning hidden" role="status"></p>
+          </div>
           <label class="field">
             <span>Preferred language</span>
             <select id="languageSelect"></select>

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   chatMessageToText,
-  parseChatMessage
+  parseChatMessage,
+  selectRecentConversationMessages
 } from "../src/chatSchema.ts";
 import {
   createToolResponsePayload,
@@ -247,4 +248,18 @@ void test("createLiveSetupMessage preserves the configured voice preference for 
       voice
     );
   }
+});
+
+void test("selectRecentConversationMessages selects up to maxMessages within character limits", () => {
+  const messages = Array.from({ length: 20 }, (_, i) => ({
+    id: `msg-${i}`,
+    role: i % 2 === 0 ? ("user" as const) : ("model" as const),
+    spokenText: `Message number ${i}`,
+    createdAt: new Date().toISOString()
+  }));
+
+  const selected = selectRecentConversationMessages(messages, 5, 1000);
+  assert.equal(selected.length, 5);
+  assert.equal(selected[0]?.id, "msg-15");
+  assert.equal(selected[4]?.id, "msg-19");
 });

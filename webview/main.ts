@@ -1,5 +1,5 @@
 import { createLocalImageContext } from "./imageContext.js";
-import { interactionStatus, isInteractionComplete } from "../src/liveInteraction.js";
+import { isInteractionComplete } from "../src/liveInteraction.js";
 import bash from "@shikijs/langs/bash";
 import c from "@shikijs/langs/c";
 import cpp from "@shikijs/langs/cpp";
@@ -136,6 +136,7 @@ interface PendingTextSubmission {
   readonly attachmentIds: readonly string[];
   readonly fromEdit?: boolean;
   readonly attachmentDisplays?: readonly AttachmentSummary[];
+  readonly recentMessages?: readonly ChatMessage[];
 }
 
 interface ServerContent {
@@ -237,6 +238,10 @@ interface HostMessage {
   readonly panel?: string;
   readonly messageId?: string;
   readonly correctedText?: string;
+  readonly voice?: string;
+  readonly status?: string;
+  readonly audioPcmBase64?: string;
+  readonly complete?: boolean;
 }
 
 interface TranscriptMessage {
@@ -439,6 +444,10 @@ const elements = {
   transcript: requiredElement<HTMLElement>("transcript"),
   voiceSelect: requiredElement<HTMLSelectElement>("voiceSelect"),
   voiceStage: requiredElement<HTMLElement>("voiceStage"),
+  testVoiceButton: requiredElement<HTMLButtonElement>("testVoiceButton"),
+  testVoiceIcon: requiredElement<HTMLElement>("testVoiceIcon"),
+  testVoiceLabel: requiredElement<HTMLElement>("testVoiceLabel"),
+  testVoiceStatus: requiredElement<HTMLElement>("testVoiceStatus"),
   debugToggle: requiredElement<HTMLButtonElement>("debugToggle"),
   debugPanel: requiredElement<HTMLElement>("debugPanel"),
   debugEntries: requiredElement<HTMLElement>("debugEntries"),
@@ -447,6 +456,11 @@ const elements = {
 };
 
 const state = {
+  isTestingVoice: false,
+  testingVoiceName: undefined as string | undefined,
+  testVoiceSources: new Set<AudioBufferSourceNode>(),
+  testVoiceTurnComplete: false,
+  nextTestVoicePlaybackTime: 0,
   activeChatCreatedAt: undefined as string | undefined,
   activeChatId: undefined as string | undefined,
   activeChatTitle: undefined as string | undefined,
@@ -546,11 +560,15 @@ function setActiveTab(tabName: "chat" | "history" | "settings"): void {
   if (tabName !== "history" && state.bulkDeleteMode) {
     setBulkDeleteMode(false);
   }
+  if (tabName !== "settings" && state.isTestingVoice) {
+    stopVoiceTest();
+  }
   elements.chatPanel.classList.toggle("is-active", tabName === "chat");
   elements.historyPanel.classList.toggle("is-active", tabName === "history");
   elements.settingsPanel.classList.toggle("is-active", tabName === "settings");
 
   if (tabName === "chat") {
+    sizeOrb();
     scrollTranscriptToBottom("auto");
   }
 }
@@ -611,6 +629,9 @@ function updateApiStatus(configured: boolean): void {
   elements.apiKeyField.classList.toggle("hidden", configured);
   elements.saveApiButton.classList.toggle("hidden", configured);
   elements.removeApiButton.classList.toggle("hidden", !configured);
+  if (configured) {
+    sizeOrb();
+  }
   if (!configured) {
     setActiveTab("chat");
   }
@@ -642,12 +663,19 @@ function updateThinkingLevelVisibility(): void {
 }
 
 function applyPreferences(preferences: Preferences): void {
-  state.preferences = preferences;
-  if (!state.sessionReady && !state.isConnecting && preferences.liveModel) state.sessionModel = preferences.liveModel;
+  const effectiveLiveModel =
+    preferences.liveModel === "gemini-3.8-live-extended-thinking"
+      ? "gemini-3.8-live"
+      : preferences.liveModel;
+  state.preferences = {
+    ...preferences,
+    ...(preferences.liveModel ? { liveModel: effectiveLiveModel } : {})
+  };
+  if (!state.sessionReady && !state.isConnecting && effectiveLiveModel) state.sessionModel = effectiveLiveModel;
   elements.voiceSelect.value = preferences.voice;
   elements.languageSelect.value = preferences.preferredLanguage;
-  if (preferences.liveModel) {
-    elements.modelSelect.value = preferences.liveModel;
+  if (effectiveLiveModel) {
+    elements.modelSelect.value = effectiveLiveModel;
   }
   if (preferences.thinkingLevel) {
     elements.thinkingLevelSelect.value = preferences.thinkingLevel;
@@ -965,6 +993,7 @@ function updateControlIcons(): void {
   );
   elements.shareScreenButton.innerHTML = lucideIconSvg("cast");
   elements.stopPlaybackButton.innerHTML = lucideIconSvg("square");
+  elements.testVoiceIcon.innerHTML = lucideIconSvg("play", 13);
 }
 
 function startTimer(): void {
@@ -1359,6 +1388,11 @@ function regenerateUserMessage(message: TranscriptMessage): void {
   clearError();
   const requestId = crypto.randomUUID();
   const chatId = ensureActiveChat(question);
+  const messageIndex = state.chatMessages.findIndex((m) => m.id === message.id);
+  const recentMessages =
+    messageIndex >= 0
+      ? state.chatMessages.slice(0, messageIndex).map((m) => ({ ...m }))
+      : state.chatMessages.map((m) => ({ ...m }));
   const value =
     "The user wants a more detailed and better answer to their previous question. " +
     `Previous question: ${question}`;
@@ -1373,7 +1407,8 @@ function regenerateUserMessage(message: TranscriptMessage): void {
       includeCurrentPage: false,
       currentPageUri: undefined,
       attachmentIds: [],
-      fromEdit: true
+      fromEdit: true,
+      recentMessages
     });
     return;
   }
@@ -1385,7 +1420,8 @@ function regenerateUserMessage(message: TranscriptMessage): void {
     includeCurrentPage: false,
     currentPageUri: undefined,
     attachmentIds: [],
-    fromEdit: true
+    fromEdit: true,
+    recentMessages
   };
   updateControls();
   void beginSession();
@@ -1537,6 +1573,7 @@ function sendCorrectedQuestion(text: string): void {
   clearError();
   const requestId = crypto.randomUUID();
   const chatId = ensureActiveChat(trimmed);
+  const recentMessages = state.chatMessages.map((m) => ({ ...m }));
 
   startProcessing(false, false);
 
@@ -1548,7 +1585,8 @@ function sendCorrectedQuestion(text: string): void {
       includeCurrentPage: false,
       currentPageUri: undefined,
       attachmentIds: [],
-      fromEdit: true
+      fromEdit: true,
+      recentMessages
     });
     return;
   }
@@ -1560,7 +1598,8 @@ function sendCorrectedQuestion(text: string): void {
     includeCurrentPage: false,
     currentPageUri: undefined,
     attachmentIds: [],
-    fromEdit: true
+    fromEdit: true,
+    recentMessages
   };
   updateControls();
   void beginSession();
@@ -2830,11 +2869,12 @@ function markAnswering(): void {
     state.analyzingImage = false;
     unmuteMicIfAutoMuted();
   }
+  state.reasoning = false;
   if (state.answering) {
     return;
   }
   state.answering = true;
-  if (state.activeSearches === 0 && !state.reasoning) {
+  if (state.activeSearches === 0) {
     setActivityIndicator("volume-2", "Answering…");
   }
 }
@@ -2842,13 +2882,13 @@ function markAnswering(): void {
 function markReasoning(): void {
   if (state.analyzingImage) {
     state.analyzingImage = false;
-    unmuteMicIfAutoMuted();
   }
   if (state.reasoning) {
     return;
   }
   state.reasoning = true;
   setActivityIndicator("brain", "Reasoning…");
+  setStatus("Reasoning", "busy");
 }
 
 function renderMessageAttachments(
@@ -3108,6 +3148,11 @@ async function dispatchTextSubmission(
     return;
   }
   if (state.activeTextRequestId !== submission.requestId) return;
+  if (state.saveChatTimer !== undefined) {
+    window.clearTimeout(state.saveChatTimer);
+    state.saveChatTimer = undefined;
+    postActiveChat();
+  }
   vscode.postMessage({
     type: "sendText",
     imageContexts,
@@ -3117,7 +3162,8 @@ async function dispatchTextSubmission(
     includeCurrentPage: submission.includeCurrentPage,
     currentPageUri: submission.currentPageUri,
     attachmentIds: submission.attachmentIds,
-    fromEdit: submission.fromEdit
+    fromEdit: submission.fromEdit,
+    recentMessages: submission.recentMessages
   });
   state.pendingTextSubmission = undefined;
   updateControls();
@@ -3159,6 +3205,8 @@ function submitTextMessage(): void {
     (a) => a.kind === "document" || a.kind === "textFile"
   );
 
+  const recentMessages = state.chatMessages.map((m) => ({ ...m }));
+
   const submission: PendingTextSubmission = {
     requestId: crypto.randomUUID(),
     text,
@@ -3169,7 +3217,8 @@ function submitTextMessage(): void {
       ? currentPage?.uri
       : undefined,
     attachmentIds: currentAttachments.map((attachment) => attachment.id),
-    attachmentDisplays: currentAttachments
+    attachmentDisplays: currentAttachments,
+    recentMessages
   };
 
   state.followTranscript = true;
@@ -3396,10 +3445,6 @@ function handleServerMessage(payload: unknown): void {
 
   if (payload.toolCall) handleToolCall(payload.toolCall);
   for (const id of payload.toolCallCancellation?.ids ?? []) state.handledFunctionCallIds.add(id);
-  if (interactionStatus(payload) === "IN_PROGRESS" && !state.suppressNextResponse) {
-    if (!state.isProcessing) startProcessing(false, false);
-    markReasoning();
-  }
   if (isInteractionComplete(payload, state.sessionModel) && !state.suppressNextResponse) {
       hideActivityIndicator();
       if (state.isRespeaking) {
@@ -3755,6 +3800,21 @@ function handleHostMessage(message: HostMessage): void {
       state.sessionReady = false;
       setStatus("Connecting", "busy");
       break;
+    case "sessionRetrying":
+      finishTranscriptTurn();
+      endProcessing();
+      clearError();
+      state.activeTextRequestId = undefined;
+      state.pendingTextSubmission = undefined;
+      state.pendingRespeak = undefined;
+      state.isConnecting = true;
+      state.sessionReady = false;
+      cleanupAudio();
+      hideActivityIndicator();
+      updateControls();
+      pushDebugLog(message.message ?? "Gemini connection lost; reconnecting once…");
+      setStatus("Reconnecting", "busy");
+      break;
     case "sessionModel":
       if (message.liveModel) state.sessionModel = message.liveModel;
       break;
@@ -3775,6 +3835,22 @@ function handleHostMessage(message: HostMessage): void {
       break;
     case "serverMessage":
       handleServerMessage(message.payload);
+      break;
+    case "voiceTestStatus":
+      handleVoiceTestStatus(message.status, message.message);
+      break;
+    case "voiceTestAudio":
+      if (message.voice && message.voice === state.testingVoiceName) {
+        if (message.audioPcmBase64) {
+          queueTestVoiceAudio(message.audioPcmBase64);
+        }
+        if (message.complete) {
+          state.testVoiceTurnComplete = true;
+          if (!state.testVoiceSources.size && state.isTestingVoice) {
+            stopVoiceTest(false);
+          }
+        }
+      }
       break;
     case "selectedCodeResponse":
       if (message.codeText) {
@@ -3858,13 +3934,6 @@ function handleHostMessage(message: HostMessage): void {
       if (message.intentional) {
         setStatus("Disconnected");
       } else {
-        // A live connection was lost (e.g. "Gemini Live connection closed
-        // (code 1006)" or a policy violation with code 1008). Stop the
-        // session here and hand control back to the user: never auto-retry,
-        // because a failing connection would otherwise loop forever,
-        // re-requesting the microphone every 1.5s and leaving the UI stuck
-        // on "Requesting microphone". The user clicks "Start live session"
-        // again once the underlying problem is resolved.
         pushDebugLog(
           `Session closed: code=${message.code ?? "unknown"}, reason=${message.reason ?? "none"}, intentional=${Boolean(message.intentional)}`
         );
@@ -4081,21 +4150,34 @@ function rgba(
 
 function sizeOrb(): void {
   const rectangle = elements.orbCanvas.getBoundingClientRect();
-  elements.orbCanvas.width = Math.max(
+  if (rectangle.width <= 0 || rectangle.height <= 0) {
+    return;
+  }
+  const nextWidth = Math.max(
     1,
     Math.round(rectangle.width * orb.devicePixelRatio)
   );
-  elements.orbCanvas.height = Math.max(
+  const nextHeight = Math.max(
     1,
     Math.round(rectangle.height * orb.devicePixelRatio)
   );
+  if (
+    elements.orbCanvas.width !== nextWidth ||
+    elements.orbCanvas.height !== nextHeight
+  ) {
+    elements.orbCanvas.width = nextWidth;
+    elements.orbCanvas.height = nextHeight;
+  }
 }
 
 function drawOrb(now: number): void {
   window.requestAnimationFrame(drawOrb);
+  if (elements.orbCanvas.width <= 1 || elements.orbCanvas.height <= 1) {
+    sizeOrb();
+  }
   const context = orb.context;
   const canvas = elements.orbCanvas;
-  if (!context || !canvas.width || !canvas.height) {
+  if (!context || !canvas.width || !canvas.height || canvas.width <= 1 || canvas.height <= 1) {
     return;
   }
 
@@ -4170,6 +4252,142 @@ function drawOrb(now: number): void {
     context.lineCap = "round";
     context.stroke();
   }
+}
+
+function setTestVoiceButtonState(status: "idle" | "loading" | "playing"): void {
+  switch (status) {
+    case "idle":
+      elements.testVoiceButton.disabled = false;
+      elements.testVoiceButton.classList.remove("is-playing");
+      elements.testVoiceIcon.innerHTML = lucideIconSvg("play", 13);
+      elements.testVoiceLabel.textContent = "Test voice";
+      elements.testVoiceButton.title = "Test selected voice";
+      break;
+    case "loading":
+      elements.testVoiceButton.disabled = false;
+      elements.testVoiceButton.classList.remove("is-playing");
+      elements.testVoiceIcon.innerHTML = lucideIconSvg("refresh-cw", 13, "is-spinning");
+      elements.testVoiceLabel.textContent = "Testing...";
+      elements.testVoiceButton.title = "Loading voice preview...";
+      break;
+    case "playing":
+      elements.testVoiceButton.disabled = false;
+      elements.testVoiceButton.classList.add("is-playing");
+      elements.testVoiceIcon.innerHTML = lucideIconSvg("square", 13);
+      elements.testVoiceLabel.textContent = "Stop";
+      elements.testVoiceButton.title = "Stop voice test";
+      break;
+  }
+}
+
+function handleVoiceTestStatus(
+  status: string | undefined,
+  errorMessage: string | undefined
+): void {
+  if (status === "loading") {
+    setTestVoiceButtonState("loading");
+  } else if (status === "stopped") {
+    state.testVoiceTurnComplete = true;
+    if (state.isTestingVoice && !state.testVoiceSources.size) {
+      stopVoiceTest(false);
+    }
+  } else if (status === "error") {
+    stopVoiceTest(false);
+    if (errorMessage) {
+      elements.testVoiceStatus.textContent = errorMessage;
+      elements.testVoiceStatus.classList.remove("hidden");
+    }
+  }
+}
+
+async function startVoiceTest(): Promise<void> {
+  const voice = elements.voiceSelect.value;
+  state.isTestingVoice = true;
+  state.testingVoiceName = voice;
+  state.testVoiceTurnComplete = false;
+  setTestVoiceButtonState("loading");
+  elements.testVoiceStatus.classList.add("hidden");
+  elements.testVoiceStatus.textContent = "";
+
+  if (!state.audioContext || state.audioContext.state === "closed") {
+    state.audioContext = new AudioContext();
+  }
+  if (state.audioContext.state === "suspended") {
+    try {
+      await state.audioContext.resume();
+    } catch {
+      // ignore
+    }
+  }
+
+  state.nextTestVoicePlaybackTime = 0;
+  vscode.postMessage({ type: "testVoice", voice });
+}
+
+function stopVoiceTest(notifyHost = true): void {
+  state.isTestingVoice = false;
+  state.testingVoiceName = undefined;
+  state.testVoiceTurnComplete = false;
+  for (const source of state.testVoiceSources) {
+    try {
+      source.stop();
+      source.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+  state.testVoiceSources.clear();
+  state.nextTestVoicePlaybackTime = 0;
+  setTestVoiceButtonState("idle");
+  if (notifyHost) {
+    vscode.postMessage({ type: "stopTestVoice" });
+  }
+}
+
+function queueTestVoiceAudio(base64: string): void {
+  const audioContext = state.audioContext;
+  if (!audioContext || audioContext.state === "closed" || !state.isTestingVoice) return;
+
+  const bytes = base64ToBytes(base64);
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  if (!sampleCount) return;
+
+  const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, sampleCount);
+  const audioBuffer = audioContext.createBuffer(
+    1,
+    sampleCount,
+    OUTPUT_SAMPLE_RATE
+  );
+  const channel = audioBuffer.getChannelData(0);
+  for (let index = 0; index < sampleCount; index += 1) {
+    channel[index] = (pcm[index] ?? 0) / 32_768;
+  }
+
+  const source = audioContext.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(audioContext.destination);
+
+  const startAt = Math.max(
+    state.nextTestVoicePlaybackTime,
+    audioContext.currentTime + 0.02
+  );
+  source.start(startAt);
+  state.nextTestVoicePlaybackTime = startAt + audioBuffer.duration;
+  state.testVoiceSources.add(source);
+
+  setTestVoiceButtonState("playing");
+
+  source.onended = () => {
+    state.testVoiceSources.delete(source);
+    try {
+      source.disconnect();
+    } catch {
+      // ignore
+    }
+    if (state.testVoiceTurnComplete && !state.testVoiceSources.size && state.isTestingVoice) {
+      stopVoiceTest(false);
+    }
+  };
 }
 
 elements.backToChatButton.addEventListener("click", () => {
@@ -4353,8 +4571,7 @@ function collectCurrentPreferences(): Preferences {
 
   const modelValue = elements.modelSelect.value;
   const liveModel: LiveModel =
-    modelValue === "gemini-3.1-flash-live-preview" ||
-    modelValue === "gemini-3.8-live-extended-thinking"
+    modelValue === "gemini-3.1-flash-live-preview"
       ? modelValue
       : "gemini-3.8-live";
 
@@ -4387,7 +4604,20 @@ function persistPreferences(showFeedback = false): void {
 }
 
 elements.voiceSelect.addEventListener("change", () => {
+  if (state.isTestingVoice) {
+    stopVoiceTest();
+  }
+  elements.testVoiceStatus.classList.add("hidden");
+  elements.testVoiceStatus.textContent = "";
   persistPreferences(false);
+});
+
+elements.testVoiceButton.addEventListener("click", () => {
+  if (state.isTestingVoice) {
+    stopVoiceTest(true);
+  } else {
+    void startVoiceTest();
+  }
 });
 
 elements.languageSelect.addEventListener("change", () => {
@@ -4518,6 +4748,35 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
 });
 
 window.addEventListener("resize", sizeOrb);
+if (typeof ResizeObserver !== "undefined") {
+  const orbObserver = new ResizeObserver(() => {
+    sizeOrb();
+  });
+  orbObserver.observe(elements.orbCanvas);
+  orbObserver.observe(elements.voiceStage);
+}
+
+elements.transcript.addEventListener(
+  "wheel",
+  (event: WheelEvent) => {
+    const target = event.target as HTMLElement | null;
+    const pre = target?.closest(".code-block pre") as HTMLElement | null;
+    if (!pre) return;
+    if (pre.scrollWidth <= pre.clientWidth) return;
+
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
+      const canScrollRight =
+        event.deltaY > 0 &&
+        pre.scrollLeft < pre.scrollWidth - pre.clientWidth - 1;
+      const canScrollLeft = event.deltaY < 0 && pre.scrollLeft > 0;
+      if (canScrollRight || canScrollLeft) {
+        pre.scrollLeft += event.deltaY;
+        event.preventDefault();
+      }
+    }
+  },
+  { passive: false }
+);
 window.addEventListener("beforeunload", () => {
   postActiveChat();
   if (state.sessionReady || state.isConnecting) {

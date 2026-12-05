@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import {
-  chatMessageToText,
-  parseChatMessage
+  parseChatMessage,
+  selectRecentConversationMessages
 } from "./chatSchema.js";
 import type { ChatMessage, ChatSummary, StoredChat } from "./types.js";
 
@@ -10,6 +10,8 @@ const MAX_CHAT_COUNT = 100;
 const MAX_CHAT_MESSAGES = 250;
 const MAX_MESSAGE_CHARACTERS = 200_000;
 const CHAT_ID_PATTERN = /^[0-9a-f-]{16,64}$/iu;
+
+export { selectRecentConversationMessages };
 
 export class ChatHistoryStore {
   private readonly chatDirectory: vscode.Uri;
@@ -100,27 +102,7 @@ export class ChatHistoryStore {
 
     try {
       const chat = await this.read(chatId);
-      const selected: ChatMessage[] = [];
-      let remainingCharacters = 24_000;
-      for (
-        let index = chat.messages.length - 1;
-        index >= 0 && selected.length < 12 && remainingCharacters > 0;
-        index -= 1
-      ) {
-        const message = chat.messages[index];
-        if (!message) {
-          continue;
-        }
-        const text = chatMessageToText(message).slice(-remainingCharacters);
-        remainingCharacters -= text.length;
-        selected.unshift({
-          ...message,
-          spokenText: text,
-          visualText: undefined,
-          markdownBlocks: undefined
-        });
-      }
-      return selected;
+      return selectRecentConversationMessages(chat.messages);
     } catch {
       return [];
     }

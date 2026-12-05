@@ -18,9 +18,10 @@ export function createLiveSetupMessage(preferences: Preferences) {
     }
   };
 
+  let thinkingConfig: { thinkingLevel: string } | undefined;
   if (isExtendedThinking) {
     const level = (preferences.thinkingLevel === "minimal" ? "low" : preferences.thinkingLevel ?? "high").toUpperCase();
-    generationConfig.thinkingConfig = {
+    thinkingConfig = {
       thinkingLevel:
         level === "LOW" ||
         level === "MEDIUM" ||
@@ -28,6 +29,7 @@ export function createLiveSetupMessage(preferences: Preferences) {
           ? level
           : "HIGH"
     };
+    generationConfig.thinkingConfig = thinkingConfig;
   }
 
   return {

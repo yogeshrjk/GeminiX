@@ -20,6 +20,7 @@ import { __iconNode as refreshCwNode } from "lucide-react/dist/esm/icons/refresh
 import { __iconNode as copyNode } from "lucide-react/dist/esm/icons/copy.mjs";
 import { __iconNode as checkNode } from "lucide-react/dist/esm/icons/check.mjs";
 import { __iconNode as share2Node } from "lucide-react/dist/esm/icons/share-2.mjs";
+import { __iconNode as playNode } from "lucide-react/dist/esm/icons/play.mjs";
 
 type LucideNode = ReadonlyArray<
   readonly [tag: string, attributes: Readonly<Record<string, string | number>>]
@@ -43,7 +44,8 @@ const ICON_NODES = {
   "refresh-cw": refreshCwNode,
   copy: copyNode,
   check: checkNode,
-  "share-2": share2Node
+  "share-2": share2Node,
+  play: playNode
 } as const;
 
 export type LucideIconName = keyof typeof ICON_NODES;
@@ -51,7 +53,7 @@ export type LucideIconName = keyof typeof ICON_NODES;
 const SVG_ATTRIBUTES =
   'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
 
-export function lucideIconSvg(name: LucideIconName, size = 16): string {
+export function lucideIconSvg(name: LucideIconName, size = 16, className = ""): string {
   const node = ICON_NODES[name] as LucideNode;
   const children = node
     .map(([tag, attributes]) => {
@@ -62,9 +64,10 @@ export function lucideIconSvg(name: LucideIconName, size = 16): string {
       return `<${tag} ${attrs}></${tag}>`;
     })
     .join("");
+  const classAttr = className ? `lucide lucide-${name} ${className}` : `lucide lucide-${name}`;
   return (
     `<svg ${SVG_ATTRIBUTES} width="${size}" height="${size}" ` +
-    `class="lucide lucide-${name}" aria-hidden="true">${children}</svg>`
+    `class="${classAttr}" aria-hidden="true">${children}</svg>`
   );
 }
 

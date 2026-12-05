@@ -49,6 +49,37 @@ export function chatMessageToText(message: ChatMessage): string {
   return [...new Set(sections)].join("\n\n");
 }
 
+export function selectRecentConversationMessages(
+  messages: readonly ChatMessage[],
+  maxMessages = 12,
+  maxCharacters = 24_000
+): readonly ChatMessage[] {
+  const selected: ChatMessage[] = [];
+  let remainingCharacters = maxCharacters;
+  for (
+    let index = messages.length - 1;
+    index >= 0 && selected.length < maxMessages && remainingCharacters > 0;
+    index -= 1
+  ) {
+    const message = messages[index];
+    if (!message) {
+      continue;
+    }
+    const text = chatMessageToText(message).slice(-remainingCharacters);
+    if (!text.trim()) {
+      continue;
+    }
+    remainingCharacters -= text.length;
+    selected.unshift({
+      ...message,
+      spokenText: text,
+      visualText: undefined,
+      markdownBlocks: undefined
+    });
+  }
+  return selected;
+}
+
 function readMarkdownBlocks(
   value: unknown,
   maxCharacters: number
